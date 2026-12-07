@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6d78ee"/>
+      <stop offset="1" stop-color="#3a44c4"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eef0fb"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#141a5c" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <!-- tile -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <!-- two-pane page: your text | translation (mirrors the app layout) -->
+  <g filter="url(#sh)">
+    <rect x="20" y="28" width="88" height="72" rx="13" fill="url(#page)"/>
+  </g>
+  <line x1="64" y1="38" x2="64" y2="90" stroke="#c9cdf2" stroke-width="2" stroke-linecap="round"/>
+  <!-- left: Latin letter with a green "corrected" mark -->
+  <text x="42" y="74" font-family="Ubuntu, 'Noto Sans', sans-serif" font-size="34" font-weight="700"
+        text-anchor="middle" fill="#22264f">A</text>
+  <rect x="30" y="82" width="24" height="5" rx="2.5" fill="#2ec27e"/>
+  <!-- right: Chinese character, linked highlight -->
+  <rect x="71" y="47" width="30" height="34" rx="7" fill="#6d78ee" fill-opacity="0.16"/>
+  <text x="86" y="74" font-family="'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" font-size="27"
+        font-weight="700" text-anchor="middle" fill="#3a44c4">文</text>
+  <!-- small link dot on the divider: the two sides are matched -->
+  <circle cx="64" cy="64" r="6.5" fill="#f6d32d" stroke="#ffffff" stroke-width="2.5"/>
+</svg>
