@@ -65,6 +65,10 @@ llama.cpp source `~/.local/src/llama.cpp` → `~/.local/opt/llama.cpp-<commit>/b
 `lingo --text "..."`, `lingo --empty`, `lingo --prefs`, `lingo --stop` (stop the model now),
 `lingo --version`.
 
+## License
+MIT (see `LICENSE`), including the icon `lingo.svg`. The model and dictionaries are not part of this
+repository; they keep their own licenses (below).
+
 ## Credits
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), [Qwen3.5](https://huggingface.co/Qwen) (Apache-2.0),
   GGUF builds by [unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF).

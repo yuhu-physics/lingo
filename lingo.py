@@ -2389,8 +2389,7 @@ class LingoApp(Adw.Application):
         a = Adw.AboutDialog(application_name="Lingo", application_icon="io.github.yuhu_physics.Lingo",
                             version=VERSION, developer_name="yuhu-physics",
                             website="https://github.com/yuhu-physics/lingo",
-                            license_type=Gtk.License.CUSTOM,
-                            license="Not yet licensed (private repository).",
+                            license_type=Gtk.License.MIT_X11,
                             comments="Local English check, Chinese ↔ English translation and dictionary.\n"
                                      "Runs entirely on this computer.\n\n"
                                      "Dictionaries: ECDICT (MIT), CC-CEDICT (CC BY-SA 4.0). "
