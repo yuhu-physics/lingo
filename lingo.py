@@ -90,6 +90,10 @@ DEFAULTS = {
     "win_w": 1100,
     "win_h": 620,
     "pane_frac": 0.56,
+    # In-app keyboard shortcuts: all empty by default (the only key Lingo sets is the GNOME hotkey,
+    # Super+T, made by install.sh). Map an action to a GTK accelerator to enable it, e.g.
+    # {"run": "<Control>Return", "copy_main": "<Control>1", "hide": "Escape"}. Actions: see SHORTCUT_ACTIONS.
+    "shortcuts": {},
 }
 OBSOLETE_KEYS = ("model_label", "auto_explain")
 
@@ -100,6 +104,42 @@ STYLE_HINT = {
     "Casual": "a casual conversation or chat message",
 }
 MODES = [("auto", "Auto"), ("en", "Polish English"), ("zh", "中文 → English"), ("en2zh", "English → 中文")]
+
+
+SHORTCUT_ACTIONS = {
+    "run": "run again",
+    "grab": "use the current mouse selection",
+    "copy_main": "copy main result (left / corrected text)",
+    "copy_second": "copy second result (right / translation)",
+    "commit": "accept edits and keep editing",
+    "zoom_in": "larger text",
+    "zoom_out": "smaller text",
+    "zoom_reset": "default text size",
+    "prefs": "preferences",
+    "hide": "close dictionary / hide window",
+}
+_SHORTCUT_MODS = None
+
+
+def parse_shortcuts(mapping):
+    """{"action": "<Control>Return"} -> {(keyval, mods): action}; bad or unknown entries are reported and skipped."""
+    global _SHORTCUT_MODS
+    if _SHORTCUT_MODS is None:
+        M = Gdk.ModifierType
+        _SHORTCUT_MODS = M.CONTROL_MASK | M.SHIFT_MASK | M.ALT_MASK | M.SUPER_MASK
+    out = {}
+    for action, accel in (mapping or {}).items():
+        if not accel:
+            continue
+        if action not in SHORTCUT_ACTIONS:
+            print(f"lingo: unknown shortcut action {action!r}", file=sys.stderr)
+            continue
+        ok, keyval, mods = Gtk.accelerator_parse(accel)
+        if not ok or not keyval:
+            print(f"lingo: cannot parse shortcut {accel!r} for {action}", file=sys.stderr)
+            continue
+        out[(Gdk.keyval_to_lower(keyval), int(mods & _SHORTCUT_MODS))] = action
+    return out
 
 
 def load_config():
@@ -1265,41 +1305,40 @@ class LingoWindow(Adw.ApplicationWindow):
         return True
 
     def _on_key(self, _c, keyval, _code, state):
-        ctrl = state & Gdk.ModifierType.CONTROL_MASK
-        if keyval == Gdk.KEY_Escape:
+        """In-app shortcuts come only from cfg["shortcuts"] (empty by default)."""
+        spec = self.app.cfg.get("shortcuts") or {}
+        key = json.dumps(spec, sort_keys=True)
+        if getattr(self, "_keymap_src", None) != key:
+            self._keymap, self._keymap_src = parse_shortcuts(spec), key
+        if not self._keymap:
+            return False
+        action = self._keymap.get((Gdk.keyval_to_lower(keyval), int(state & _SHORTCUT_MODS)))
+        if action is None:
+            return False
+        if action == "hide":
             if self.dict_panel.get_reveal_child():
                 self.dict_panel.set_reveal_child(False)
-                return True
-            self.close()
-            return True
-        if ctrl and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            else:
+                self.close()
+        elif action == "run":
             self.run()
-            return True
-        if ctrl and keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+        elif action == "zoom_in":
             self.app.zoom(+1)
-            return True
-        if ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_underscore, Gdk.KEY_KP_Subtract):
+        elif action == "zoom_out":
             self.app.zoom(-1)
-            return True
-        if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+        elif action == "zoom_reset":
             self.app.zoom(0)
-            return True
-        if ctrl and keyval == Gdk.KEY_r:
+        elif action == "grab":
             self.grab_selection()
-            return True
-        if ctrl and keyval == Gdk.KEY_e:
+        elif action == "commit":
             self.commit_review()
-            return True
-        if ctrl and keyval == Gdk.KEY_1:
+        elif action == "copy_main":
             self.copy(self.left_text() if self.mode == "en" else self.card_main.clean_text)
-            return True
-        if ctrl and keyval == Gdk.KEY_2:
+        elif action == "copy_second":
             self.copy(self.card_main.clean_text)
-            return True
-        if ctrl and keyval == Gdk.KEY_comma:
+        elif action == "prefs":
             self.app.show_prefs()
-            return True
-        return False
+        return True
 
     def _on_close(self, *_):
         if os.environ.get("LINGO_TEST"):
@@ -2375,13 +2414,18 @@ class LingoApp(Adw.Application):
             GLib.timeout_add(700, shoot, 0)
 
     def show_shortcuts(self):
-        d = Adw.AlertDialog(heading="Keyboard shortcuts", body=(
-            "Ctrl+Enter   run again\nCtrl+R   use the current mouse selection\n"
-            "Ctrl+1   copy main result\nCtrl+2   copy second result\n"
-            "Ctrl+E   accept edits and keep editing\nCtrl+plus / minus / 0   text size (also Ctrl+wheel)\n"
-            "Ctrl+,   preferences\nEsc   close dictionary / hide\n\n"
-            "Click an edit to undo or redo it. Hover a sentence to see its translation.\n"
-            "Double-click a word for the dictionary."))
+        spec = {a: k for a, k in (self.cfg.get("shortcuts") or {}).items() if k and a in SHORTCUT_ACTIONS}
+        if spec:
+            lines = "\n".join(f"{k}   {SHORTCUT_ACTIONS[a]}" for a, k in spec.items())
+        else:
+            lines = "No in-app shortcuts are set."
+        body = ("Super+T   open Lingo on the current mouse selection (GNOME hotkey)\n\n" + lines + "\n\n"
+                "To add one, edit \"shortcuts\" in " + CONFIG_PATH.replace(HOME, "~") + ", e.g.\n"
+                "{\"run\": \"<Control>Return\", \"hide\": \"Escape\"}\n"
+                "Actions: " + ", ".join(SHORTCUT_ACTIONS) + ".\n\n"
+                "Ctrl+wheel changes text size. Click an edit to undo or redo it. "
+                "Hover a sentence to see its translation. Double-click a word for the dictionary.")
+        d = Adw.AlertDialog(heading="Keyboard shortcuts", body=body)
         d.add_response("ok", "OK")
         d.present(self.win)
 

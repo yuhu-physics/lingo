@@ -53,14 +53,21 @@ llama.cpp source `~/.local/src/llama.cpp` → `~/.local/opt/llama.cpp-<commit>/b
 ## Use
 | Key | Action |
 |---|---|
-| Super+T | open Lingo on the current mouse selection |
-| Ctrl+Enter / Ctrl+R | run again / take the current selection |
-| Ctrl+1 / Ctrl+2 | copy the left (corrected) / right (translation) text |
-| Ctrl+E | accept the edits and keep editing |
-| Ctrl+plus / minus / 0, Ctrl+wheel | text size |
+| Super+T | open Lingo on the current mouse selection (the only key Lingo sets) |
+| Ctrl+wheel | text size |
 | double-click a word | dictionary |
-| Ctrl+, | preferences |
-| Esc | close the dictionary / hide |
+
+In-app keyboard shortcuts are empty by default, so Lingo never takes keys from you. To add any,
+put a `shortcuts` map in `~/.config/lingo/config.json` (GTK accelerator syntax), for example:
+
+```json
+"shortcuts": {"run": "<Control>Return", "grab": "<Control>r", "copy_main": "<Control>1",
+              "copy_second": "<Control>2", "commit": "<Control>e", "zoom_in": "<Control>plus",
+              "zoom_out": "<Control>minus", "zoom_reset": "<Control>0", "prefs": "<Control>comma",
+              "hide": "Escape"}
+```
+
+Use only the ones you want. Menu → Keyboard shortcuts lists what is currently set.
 
 `lingo --text "..."`, `lingo --empty`, `lingo --prefs`, `lingo --stop` (stop the model now),
 `lingo --version`.
