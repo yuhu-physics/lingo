@@ -941,7 +941,7 @@ def theme_css(cfg, dark):
         fam = re.sub(r"\s+[\d.]+$", "", Gtk.Settings.get_default().props.gtk_font_name or "") or fam
     except Exception:  # noqa: BLE001
         pass
-    lines.append(f".lingo-text, .lingo-text text {{ font-size: {pt}pt; "
+    lines.append(f".lingo-text, .lingo-text text {{ font-size: {pt}pt; line-height: 1.45; "
                  f"font-family: \"{fam}\", \"Noto Sans CJK SC\", \"Source Han Sans SC\", sans-serif; }}")
     return "\n".join(lines)
 
@@ -1393,9 +1393,13 @@ class LingoWindow(Adw.ApplicationWindow):
             c = _rgba(col)
             c.alpha = 0.28 if dark else 0.22
             tag.set_property("background-rgba", c)
-        t.lookup("sug").set_property("underline-rgba", _rgba("#ff6b5e" if dark else "#e01b24"))
-        hl = _rgba("#ff6b5e" if dark else "#e01b24")
-        hl.alpha = 0.16 if dark else 0.10
+        red = "#ff5c4d" if dark else "#d0161f"
+        t.lookup("sug").set_property("underline-rgba", _rgba(red))
+        tint = _rgba(red)
+        tint.alpha = 0.30 if dark else 0.18   # always-on tint: easy to spot while reading
+        t.lookup("sug").set_property("background-rgba", tint)
+        hl = _rgba(red)
+        hl.alpha = 0.48 if dark else 0.32     # hovered suggestion
         t.lookup("sughl").set_property("background-rgba", hl)
 
     # --------------------------------------------------------------- helpers
