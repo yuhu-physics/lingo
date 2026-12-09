@@ -38,7 +38,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_ID = os.environ.get("LINGO_APP_ID", "io.github.yuhu_physics.Lingo")  # override only for tests
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("LINGO_CONFIG", os.path.join(HOME, ".config", "lingo", "config.json"))
 RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "lingo")
