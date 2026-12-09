@@ -8,8 +8,10 @@ computer. No text leaves the machine.
 
 ## What it does
 - **English → corrected English**: the corrections appear in place in your text (green = inserted, red
-  strike = removed). Click an edit to undo or redo it, use undo-all / redo-all / accept, or just keep
-  typing. A switch turns grammar correction off.
+  strike = removed). Click an edit to undo or redo it, use undo-all / redo-all / accept, or just type,
+  paste or delete: the text stays editable and keeps the edits as shown. A switch turns grammar
+  correction off, and Preferences → Correction strength sets how much is changed: **Essential**
+  (default, real errors only), **Standard** (also awkward phrasing) or **Native** (make it sound native).
 - **English → 中文**: a faithful Chinese translation of what you wrote (it keeps your mistakes, so
   you can check what your English really says).
 - **中文 → English**: translation for academic writing, email or chat.

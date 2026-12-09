@@ -73,6 +73,7 @@ DEFAULTS = {
     "style": "Academic",
     "mode": "auto",         # header dropdown: auto | en | zh | en2zh (remembered)
     "correct": True,        # English: grammar correction shown in the input pane
+    "correct_level": "essential",  # essential (real errors only) | standard | native
     "meaning": True,        # English: Chinese meaning in the right pane
     "dict_context": True,   # dictionary panel: also ask the model for the meaning in this sentence
     "alternatives": "ask",  # rewrites (3 alternative versions): ask (Rewrite button) | always
@@ -209,16 +210,36 @@ def _glossary_rule(cfg, translate=False):
     return " Never change these terms: " + ", ".join(terms) + "."
 
 
+CORRECT_LEVELS = [("essential", "Essential"), ("standard", "Standard"), ("native", "Native")]
+_LEVEL_RULES = {
+    "essential": (
+        "Fix ONLY clear errors: grammar (subject-verb agreement, tense, articles, singular/plural, "
+        "word form), spelling, wrong prepositions and broken punctuation. Do NOT change word choice, "
+        "style, tone, word order or sentence structure when the original is grammatically correct and "
+        "understandable, even if a native speaker would phrase it differently. Do not add or remove "
+        "commas unless one is required. Prefer leaving a sentence unchanged over improving it."
+    ),
+    "standard": (
+        "Correct grammar, spelling, articles, prepositions, word choice and awkward phrasing. "
+        "Make minimal edits: fix real errors, do not swap correct words for synonyms, and only "
+        "rephrase a sentence if it is unclear or unnatural."
+    ),
+    "native": (
+        "Correct all errors and make the text read as if written by a fluent native speaker: fix "
+        "unidiomatic word choice, collocations and awkward or non-native sentence structure, and "
+        "rephrase where it clearly improves clarity or flow. Do not add new content."
+    ),
+}
+
+
 def fix_prompt(style, cfg):
     hint = STYLE_HINT.get(style, STYLE_HINT["Academic"])
+    rule = _LEVEL_RULES.get(cfg.get("correct_level"), _LEVEL_RULES["essential"])
     return (
         f"You are a careful English editor for {cfg.get('writer') or DEFAULTS['writer']}. "
-        f"The text is for {hint}. Correct grammar, spelling, articles, prepositions, word choice "
-        "and awkward phrasing. Keep the meaning, technical terms, symbols, numbers, LaTeX and "
-        "line breaks. Make minimal edits: fix real errors, do not swap correct words for synonyms, and only "
-        "rephrase a sentence if it is unclear or unnatural. If the text "
-        "contains Chinese words or phrases, replace each with the most suitable English. "
-        "If the text is already correct, return it unchanged."
+        f"The text is for {hint}. {rule} Keep the meaning, technical terms, symbols, numbers, LaTeX "
+        "and line breaks. If the text contains Chinese words or phrases, replace each with the most "
+        "suitable English. If the text is already correct, return it unchanged."
         + _glossary_rule(cfg)
         + " Output ONLY the corrected text, no quotes, no comments."
     )
@@ -1035,6 +1056,9 @@ class LingoWindow(Adw.ApplicationWindow):
         b.create_tag("busy")
         b.create_tag("hover")
         b.create_tag("align")
+        self._prog = False  # True while the app itself rewrites the buffer
+        b.connect("insert-text", self._on_src_insert)
+        b.connect("delete-range", self._on_src_delete)
         src_scroll = Gtk.ScrolledWindow(child=self.src, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         src_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         src_frame.add_css_class("card")
@@ -1383,6 +1407,7 @@ class LingoWindow(Adw.ApplicationWindow):
     # --------------------------------------------------------------- in-place corrections
     def render_src(self, busy=-1):
         b = self.src_buf
+        self._prog = True
         b.begin_irreversible_action()
         b.set_text("")
         self.ranges, self.offmap = [], []
@@ -1402,6 +1427,7 @@ class LingoWindow(Adw.ApplicationWindow):
             res += n if counts else 0
             orig += n if counts_o else 0
         b.end_irreversible_action()
+        self._prog = False
         self.src_plain = False
         self._hover = None
         self._align_key = None
@@ -1458,7 +1484,7 @@ class LingoWindow(Adw.ApplicationWindow):
             b = self.src_buf
             b.remove_tag_by_name("hover", b.get_start_iter(), b.get_end_iter())
             self._hover = hid
-            self.src.set_cursor_from_name("pointer" if hid is not None else ("default" if self.review else "text"))
+            self.src.set_cursor_from_name("pointer" if hid is not None else "text")
             if hid is not None:
                 for s, e, h in self.ranges:
                     if h == hid:
@@ -1487,6 +1513,56 @@ class LingoWindow(Adw.ApplicationWindow):
         last = self.offmap[-1] if self.offmap else None
         return (last[2] + (last[1] if last[3] else 0)) if last else 0
 
+    def _set_src_text(self, text):
+        """Programmatic replace of the left text (not a user edit)."""
+        self._prog = True
+        b = self.src_buf
+        b.begin_irreversible_action()
+        b.set_text(text)
+        b.end_irreversible_action()
+        self._prog = False
+
+    def _on_src_insert(self, buf, it, text, _n):
+        """User typing / pasting / middle-click / drop into the left pane."""
+        if self._prog:
+            return
+        if not self.review:
+            if self.units:  # text changed: sentence links are stale
+                self.units = {}
+                self._align_clear()
+            return
+        # While edits are shown: keep the edits as currently applied, turn the pane into plain text,
+        # and insert at the matching place.
+        buf.stop_emission_by_name("insert-text")
+        pos = self._res_offset(it.get_offset())
+        GLib.idle_add(self._edit_after_review, pos, pos, text)
+
+    def _on_src_delete(self, buf, start, end):
+        if self._prog:
+            return
+        if not self.review:
+            if self.units:
+                self.units = {}
+                self._align_clear()
+            return
+        buf.stop_emission_by_name("delete-range")
+        a, z = self._res_offset(start.get_offset()), self._res_offset(end.get_offset())
+        GLib.idle_add(self._edit_after_review, min(a, z), max(a, z), "")
+
+    def _edit_after_review(self, a, z, text):
+        if self.review:
+            self.commit_review()
+        b = self.src_buf
+        b.begin_user_action()
+        if z > a:
+            b.delete(b.get_iter_at_offset(a), b.get_iter_at_offset(z))
+        if text:
+            b.insert(b.get_iter_at_offset(a), text)
+        b.end_user_action()
+        b.place_cursor(b.get_iter_at_offset(a + len(text)))
+        self.src.grab_focus()
+        return False
+
     def commit_review(self):
         """Turn the reviewed text (edits as currently applied) into plain editable text."""
         if not (self.review and self.doc):
@@ -1497,9 +1573,7 @@ class LingoWindow(Adw.ApplicationWindow):
         self.review = False
         self.gen += 1  # stop anything still running on the old text
         b = self.src_buf
-        b.begin_irreversible_action()
-        b.set_text(text)
-        b.end_irreversible_action()
+        self._set_src_text(text)
         b.place_cursor(b.get_iter_at_offset(min(newoff, len(text))))
         self.src.set_editable(True)
         self.src.set_cursor_visible(True)
@@ -1778,7 +1852,7 @@ class LingoWindow(Adw.ApplicationWindow):
         self.doc = None
         self.src.set_editable(True)
         self.src.set_cursor_visible(True)
-        self.src_buf.set_text(text)
+        self._set_src_text(text)
         self._update_left_head()
         if text and self.app.cfg["auto_run"]:
             self.run()
@@ -1816,8 +1890,8 @@ class LingoWindow(Adw.ApplicationWindow):
         do_fix = mode == "en" and cfg["correct"]
         if do_fix:
             self.review = True
-            self.src.set_editable(False)
-            self.src.set_cursor_visible(False)
+            self.src.set_editable(True)  # editing / pasting turns the shown result into plain text
+            self.src.set_cursor_visible(True)
             self.render_src(busy=self.doc.work()[0] if self.doc.work() else -1)
             self.left_spinner.set_visible(True)
             self.left_spinner.set_spinning(True)
@@ -1825,9 +1899,7 @@ class LingoWindow(Adw.ApplicationWindow):
         else:
             self.src.set_editable(True)
             self.src.set_cursor_visible(True)
-            self.src_buf.begin_irreversible_action()
-            self.src_buf.set_text(text)
-            self.src_buf.end_irreversible_action()
+            self._set_src_text(text)
             self._update_left_head()
         jobs = []
         if do_fix:
@@ -2062,6 +2134,23 @@ class LingoWindow(Adw.ApplicationWindow):
             print("lingo: resolved(undo1):", repr(self.doc.resolved()[:300]), flush=True)
             print("lingo: left_text      :", repr(self.left_text()[:300]), flush=True)
         z = os.environ.get("LINGO_TEST_ZOOM")
+        paste = os.environ.get("LINGO_TEST_PASTE")
+        if paste and self.review and self.doc and not getattr(self, "_t_paste", False):
+            self._t_paste = True
+            b = self.src_buf
+            print("lingo: paste: shown result :", repr(self.doc.resolved()[:200]), flush=True)
+            it = b.get_start_iter()
+            it.forward_to_line_end()  # paste at end of the first line, as GTK paste does (interactive)
+            b.insert_interactive(it, paste, -1, True)
+            s, e = b.get_start_iter(), b.get_start_iter()
+            e.forward_chars(3)
+            b.delete_interactive(s, e, True)  # then delete the first 3 characters (Backspace-like)
+
+            def report():
+                print(f"lingo: paste: review={self.review} editable={self.src.get_editable()}", flush=True)
+                print("lingo: paste: left_text    :", repr(self.left_text()[:240]), flush=True)
+                return False
+            GLib.timeout_add(300, report)
         if z:
             for _ in range(abs(int(z))):
                 self.app.zoom(1 if int(z) > 0 else -1)
@@ -2174,6 +2263,8 @@ class Prefs(Adw.PreferencesDialog):
         page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
         g = Adw.PreferencesGroup(title="English input")
         g.add(self._switch("Correct grammar", "Show edits in place in the left pane", "correct"))
+        g.add(self._combo("Correction strength", "From real errors only to native-sounding",
+                          "correct_level", CORRECT_LEVELS))
         g.add(self._switch("Chinese meaning", "Faithful 中文 translation of what you wrote", "meaning"))
         g.add(self._switch("Dictionary: meaning in this sentence",
                            "Double-click a word: also ask the local model what it means here", "dict_context"))
