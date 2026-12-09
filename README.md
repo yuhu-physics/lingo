@@ -7,11 +7,17 @@ computer. No text leaves the machine.
 ![Lingo](docs/screenshot.png)
 
 ## What it does
-- **English → corrected English**: the corrections appear in place in your text (green = inserted, red
-  strike = removed). Click an edit to undo or redo it, use undo-all / redo-all / accept, or just type,
-  paste or delete: the text stays editable and keeps the edits as shown. A switch turns grammar
-  correction off, and Preferences → Correction strength sets how much is changed: **Essential**
-  (default, real errors only), **Standard** (also awkward phrasing) or **Native** (make it sound native).
+- **English → corrected English**: problems are underlined in red, as in Grammarly. Hover (or click)
+  one for a small translucent card with the fix: click the fix to accept it (Ctrl+Z undoes), or
+  Dismiss. "Accept all" / "Dismiss all" sit in the pane header. Your text stays plain and editable
+  at all times. A switch turns grammar checking off, and Preferences → Correction strength sets how
+  much is changed: **Essential** (default, real errors only), **Standard** (also awkward phrasing) or
+  **Native** (make it sound native).
+- **Live update while typing**: about 0.7 s after you stop typing, only the sentences you changed are
+  re-translated and re-checked (results are cached per sentence); if most of a paragraph changed, that
+  paragraph is re-translated as a whole. The sentence you are still writing is checked after a longer
+  pause, so underlines never appear under your cursor. Typical cost: one sentence ≈ 0.3–0.6 s of GPU.
+  Can be turned off in Preferences (then ▶ updates).
 - **English → 中文**: a faithful Chinese translation of what you wrote (it keeps your mistakes, so
   you can check what your English really says).
 - **中文 → English**: translation for academic writing, email or chat.

@@ -2,11 +2,12 @@
 """Lingo - local English check / Chinese<->English popup (GTK4 + libadwaita).
 
 Select text anywhere, press the hotkey (default Super+T). Two panes, left | right:
-  left  = your text. For English the corrections appear IN PLACE (green = inserted,
-          red strike = removed); click an edit to undo / redo it, type to keep editing.
-  right = 中文意思 of what you wrote (English input), or the English translation +
-          alternative phrasings (Chinese input), plus "Why" reasons for the edits.
-Long text is processed paragraph by paragraph, so results appear progressively.
+  left  = your text, always editable. For English, problems are underlined in red; hover (or
+          click) one for a small card with the fix: click the fix to accept it, or Dismiss.
+  right = 中文 meaning of what you wrote (English input) or the English translation (Chinese
+          input), keeping your line breaks / lists / headings. Hover a sentence to link both sides.
+While you type, only the sentences you changed are re-translated / re-checked (cached per
+sentence); a mostly rewritten paragraph is re-translated as a whole.
 Copy buttons put the result into BOTH the PRIMARY selection (middle-click) and
 the clipboard (Ctrl+V).
 
@@ -74,6 +75,9 @@ DEFAULTS = {
     "mode": "auto",         # header dropdown: auto | en | zh | en2zh (remembered)
     "correct": True,        # English: grammar correction shown in the input pane
     "correct_level": "essential",  # essential (real errors only) | standard | native
+    "live": True,           # update while typing (only changed sentences are re-sent)
+    "live_delay_ms": 700,   # pause before a live update
+    "grammar_idle_ms": 1800,  # the sentence being typed is checked only after this pause
     "meaning": True,        # English: Chinese meaning in the right pane
     "dict_context": True,   # dictionary panel: also ask the model for the meaning in this sentence
     "alternatives": "ask",  # rewrites (3 alternative versions): ask (Rewrite button) | always
@@ -545,6 +549,74 @@ def numbered_prompt(base, n):
             f"output exactly {n} lines in the same order, each as '<number>. <translation>'. Nothing else.")
 
 
+def numbered_fix_prompt(base, n):
+    return (base + f" The input is {n} numbered sentences, one per line. Correct each one separately and "
+            f"output exactly {n} lines in the same order, each as '<number>. <corrected sentence>'. Nothing else.")
+
+
+def context_rule(paragraph):
+    return (" For context only (do not translate it again), the full paragraph is: «" + paragraph + "».")
+
+
+def sug_hunks(a, b):
+    """Grammarly-style suggestions from sentence a to corrected b -> [(start, end, old, new)] on a.
+    Neighbouring edits separated by one space merge; pure insertions attach to the next (or previous)
+    word so there is always something to underline; whitespace-only changes are dropped."""
+    raw, pos = [], 0
+    for sg in diff_segs(a, b):
+        if sg[0] == "eq":
+            pos += len(sg[1])
+            continue
+        raw.append([pos, pos + len(sg[1]), sg[2]])
+        pos += len(sg[1])
+    merged = []
+    for h in raw:
+        if merged and h[0] - merged[-1][1] <= 1 and not a[merged[-1][1]:h[0]].strip():
+            merged[-1][2] += a[merged[-1][1]:h[0]] + h[2]
+            merged[-1][1] = h[1]
+        else:
+            merged.append(h)
+    out = []
+    for s, e, new in merged:
+        old = a[s:e]
+        if old.split() == new.split():
+            continue
+        if not old.strip():  # insertion: underline the following word (or the previous one at the end)
+            m = re.match(r"\S+", a[e:])
+            if m:
+                new, e = new + a[e:e + m.end()], e + m.end()
+            else:
+                m = re.search(r"\S+\s*$", a[:s])
+                if not m:
+                    continue
+                new, s = a[m.start():s] + new, m.start()
+        out.append((s, e, a[s:e], new))
+    return out
+
+
+def build_segs(text, segs_src, parts, joiner, ci):
+    """Rebuild one chunk's translation with the source layout: [(text, align_key|None, tag|None)].
+    parts[i] = translation of the i-th sentence, or None while pending."""
+    segs, si, prev = [], 0, None
+    for idx, (kd, s, e) in enumerate(segs_src):
+        if kd == "sent":
+            if prev == "sent" and joiner:  # e.g. 。 directly followed by a sentence
+                segs.append((joiner, None, None))
+            p = parts[si] if si < len(parts) else None
+            segs.append((p.strip(), (ci, si), None) if p is not None else ("…", None, "pending"))
+            si += 1
+        elif kd == "gap":
+            nxt = next((k2 for k2, _a, _b in segs_src[idx + 1:] if k2 != "gap"), None)
+            g = joiner if nxt == "sent" and prev == "sent" else ""
+            segs.append((g, None, None))
+            if g:
+                kd = "joined"
+        else:  # 'nl' / 'mark' copied verbatim
+            segs.append((text[s:e], None, None))
+        prev = kd
+    return segs
+
+
 def parse_numbered(out, n):
     """'1. ...' lines -> list of n strings, or None if the numbering does not match."""
     got = {}
@@ -727,6 +799,7 @@ class Server:
         return self.proc is not None and self.proc.poll() is None
 
     def stream(self, system, user, on_token, cancelled, max_tokens=1024):
+        self.n_req = getattr(self, "n_req", 0) + 1  # request / token counters (status bar, tests)
         body = json.dumps({
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": True, "temperature": 0.2, "top_p": 0.9, "max_tokens": max_tokens,
@@ -758,6 +831,7 @@ class Server:
                         on_token(piece)
         finally:
             c.close()
+            self.n_tok = getattr(self, "n_tok", 0) + ntok
         return (timings or {}).get("predicted_per_second") or (ntok / max(time.time() - t0, 1e-3))
 
     def complete(self, system, user, cancelled, max_tokens=1024):
@@ -817,6 +891,15 @@ BASE_CSS = """
 .swatch:checked { border: 3px solid var(--window-fg-color); }
 .swatch-system { background: conic-gradient(#e66100, #f6d32d, #33d17a, #3584e4, #9141ac, #e66100); }
 .swatch-default { background: linear-gradient(135deg, #fafafa 50%, #242424 50%); }
+/* suggestion hover card: translucent, soft shadow, two text sizes, one primary action */
+popover.lingo-sugpop > contents { background-color: alpha(var(--popover-bg-color), 0.86);
+    border-radius: 12px; padding: 8px 8px 4px 8px; min-width: 150px;
+    box-shadow: 0 6px 22px alpha(black, 0.22), 0 0 0 1px alpha(currentColor, 0.08); }
+.lingo-sug-old { font-size: 0.85em; opacity: 0.6; padding: 0 6px; }
+.lingo-sug-new { padding: 4px 6px; border-radius: 8px; color: var(--accent-color);
+    transition: background-color 160ms ease-out; }
+.lingo-sug-new:hover { background-color: alpha(var(--accent-bg-color), 0.14); }
+.lingo-sug-act { font-size: 0.85em; padding: 2px 8px; min-height: 24px; opacity: 0.75; }
 """
 
 
@@ -955,6 +1038,27 @@ class Card(Gtk.Box):
         """Start a provisional (streaming) part that replace_tail() swaps for the final segments."""
         self.tail = len(self.clean_text)
 
+    def render(self, parts):
+        """Rebuild the whole text: parts = [(text, align_key|None, tag|None)] (live updates)."""
+        self.view.set_visible(True)
+        self.rows.set_visible(False)
+        b = self.buf
+        b.set_text("")
+        self.ranges, txt = [], ""
+        for text, key, tag in parts:
+            if not text:
+                continue
+            s = len(txt)
+            if tag:
+                b.insert_with_tags_by_name(b.get_end_iter(), text, tag)
+            else:
+                b.insert(b.get_end_iter(), text)
+            txt += text
+            if key is not None and text.strip():
+                self.ranges.append((s, s + len(text.rstrip()), key))
+        self.clean_text = txt
+        self.tail = len(txt)
+
     def replace_tail(self, segs):
         """segs: [(text, align_key|None)]"""
         b = self.buf
@@ -995,7 +1099,7 @@ class LingoWindow(Adw.ApplicationWindow):
         header.set_title_widget(title_box)
         paste_btn = Gtk.Button(icon_name="edit-paste-symbolic", tooltip_text="Use current selection (Ctrl+R)")
         paste_btn.connect("clicked", lambda *_: self.grab_selection())
-        run_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Run (Ctrl+Enter)")
+        run_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Update now")
         run_btn.connect("clicked", lambda *_: self.run())
         header.pack_start(paste_btn)
         header.pack_start(run_btn)
@@ -1056,6 +1160,8 @@ class LingoWindow(Adw.ApplicationWindow):
         b.create_tag("busy")
         b.create_tag("hover")
         b.create_tag("align")
+        b.create_tag("sug", underline=Pango.Underline.ERROR)  # colour set in _retheme_tags
+        b.create_tag("sughl")
         self._prog = False  # True while the app itself rewrites the buffer
         b.connect("insert-text", self._on_src_insert)
         b.connect("delete-range", self._on_src_delete)
@@ -1079,16 +1185,14 @@ class LingoWindow(Adw.ApplicationWindow):
         self.grammar_sw.connect("notify::active", self._on_grammar)
         self.grammar_box.append(gl)
         self.grammar_box.append(self.grammar_sw)
-        self.undo_all_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo all edits (show original)")
-        self.redo_all_btn = Gtk.Button(icon_name="edit-redo-symbolic", tooltip_text="Re-apply all edits")
-        self.accept_btn = Gtk.Button(icon_name="object-select-symbolic",
-                                     tooltip_text="Accept the shown edits and keep editing (Ctrl+E)")
-        self.left_copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy (Ctrl+1)")
+        self.undo_all_btn = Gtk.Button(icon_name="edit-clear-all-symbolic", tooltip_text="Dismiss all suggestions")
+        self.redo_all_btn = Gtk.Button(icon_name="object-select-symbolic", tooltip_text="Accept all suggestions")
+        self.accept_btn = Gtk.Button(visible=False)  # kept for layout code; not used since live mode
+        self.left_copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy your text")
         for w in (self.undo_all_btn, self.redo_all_btn, self.accept_btn, self.left_copy):
             w.add_css_class("flat")
-        self.undo_all_btn.connect("clicked", lambda *_: self.set_all(False))
-        self.redo_all_btn.connect("clicked", lambda *_: self.set_all(True))
-        self.accept_btn.connect("clicked", lambda *_: self.commit_review())
+        self.undo_all_btn.connect("clicked", lambda *_: self.dismiss_all())
+        self.redo_all_btn.connect("clicked", lambda *_: self.accept_all())
         self.left_copy.connect("clicked", lambda *_: self.copy(self.left_text()))
         for w in (self.left_title, self.edit_count, self.left_spinner, self.grammar_box, self.undo_all_btn,
                   self.redo_all_btn, self.accept_btn, self.left_copy):
@@ -1201,16 +1305,32 @@ class LingoWindow(Adw.ApplicationWindow):
         self.paned.connect("notify::position", self._on_pane_moved)
 
         self.gen = 0
+        self.fgen = 0
         self.mode = "en"
-        self.doc = None        # Doc while reviewing corrections
-        self.review = False
-        self.ranges = []       # (buf_start, buf_end, hunk_id)
-        self.offmap = []       # (buf_start, length, res_start, counts_res, orig_start, counts_orig)
-        self.units = {}        # align key -> (orig_start, orig_end)
-        self.src_plain = True  # left buffer == original text (no diff rendering)
+        self.doc = None        # unused since live mode (kept for old helpers)
+        self.review = False    # always False since live mode: the left text is plain, suggestions are underlines
+        self.ranges = []
+        self.offmap = []
+        self.units = {}        # align key -> (start, end) in the left text
+        self.src_plain = True
         self._align_key = None
         self._hover = None
         self._last_toggle = None
+        # live engine
+        self.sugs = []         # {'ms','me' (marks), 'a' old, 'b' new, 'sent', 'F', 'rs','re'}
+        self.dismissed = set() # (sentence, old, new)
+        self.tcache = {}       # (prompt key, sentence) -> translation
+        self.ccache = {}       # (prompt key, chunk) -> translation text (model merged sentences)
+        self.fcache = {}       # (prompt key, sentence) -> corrected sentence
+        self.rchunks, self.rkind = [], None
+        self._rprev = {}       # chunk index -> last translated text (shown dim while it updates)
+        self._live_id = self._gram_id = self._hover_id = self._hide_id = self._rrender_id = 0
+        self._last_edit = 0.0
+        self._last_text = None
+        self._live_ready = False
+        self._busy = set()
+        self._t_run = None
+        self._build_sug_popover()
         self._retheme_tags()
         self._reset_right("en")
         self._update_left_head()
@@ -1273,6 +1393,10 @@ class LingoWindow(Adw.ApplicationWindow):
             c = _rgba(col)
             c.alpha = 0.28 if dark else 0.22
             tag.set_property("background-rgba", c)
+        t.lookup("sug").set_property("underline-rgba", _rgba("#ff6b5e" if dark else "#e01b24"))
+        hl = _rgba("#ff6b5e" if dark else "#e01b24")
+        hl.alpha = 0.16 if dark else 0.10
+        t.lookup("sughl").set_property("background-rgba", hl)
 
     # --------------------------------------------------------------- helpers
     def _reset_right(self, mode):
@@ -1291,15 +1415,17 @@ class LingoWindow(Adw.ApplicationWindow):
         self._align_clear()
 
     def _update_left_head(self):
-        rev = self.review and self.doc is not None
-        n = len(self.doc.real_hunks()) if rev else 0
-        on = sum(1 for h in self.doc.real_hunks() if h["on"]) if rev else 0
-        for w in (self.undo_all_btn, self.redo_all_btn, self.accept_btn):
-            w.set_visible(rev and n > 0)
+        n = len(self.sugs)
+        for w in (self.undo_all_btn, self.redo_all_btn):
+            w.set_visible(n > 0)
+        self.accept_btn.set_visible(False)
         self.grammar_box.set_visible(self.mode in ("en", "en2zh"))
-        if rev and n:
-            self.edit_count.set_text(f"{on}/{n} edits" if on != n else f"{n} edits")
-        elif rev and not self.left_spinner.get_visible():
+        checking = "f" in self._busy
+        if n:
+            self.edit_count.set_text(f"{n} suggestion{'s' if n > 1 else ''}" + (" · checking…" if checking else ""))
+        elif checking:
+            self.edit_count.set_text("checking…")
+        elif self.mode == "en" and self.app.cfg["correct"] and self._last_text:
             self.edit_count.set_text("✓")
         else:
             self.edit_count.set_text("")
@@ -1318,8 +1444,8 @@ class LingoWindow(Adw.ApplicationWindow):
             return
         cfg["correct"] = sw.get_active()
         save_config(cfg)
-        if self.review and self.doc and not cfg["correct"]:
-            self.commit_review_to_original()
+        if not cfg["correct"]:
+            self._clear_sugs()
         self.run()
 
     def _on_wheel(self, ctl, _dx, dy):
@@ -1355,7 +1481,7 @@ class LingoWindow(Adw.ApplicationWindow):
         elif action == "grab":
             self.grab_selection()
         elif action == "commit":
-            self.commit_review()
+            self.accept_all()
         elif action == "copy_main":
             self.copy(self.left_text() if self.mode == "en" else self.card_main.clean_text)
         elif action == "copy_second":
@@ -1402,120 +1528,223 @@ class LingoWindow(Adw.ApplicationWindow):
         return b.get_text(b.get_start_iter(), b.get_end_iter(), False)
 
     def left_text(self):
-        return self.doc.resolved() if (self.review and self.doc) else self.src_text()
+        return self.src_text()
 
-    # --------------------------------------------------------------- in-place corrections
-    def render_src(self, busy=-1):
-        b = self.src_buf
-        self._prog = True
-        b.begin_irreversible_action()
-        b.set_text("")
-        self.ranges, self.offmap = [], []
-        off = res = orig = 0
-        for text, tags, hid, counts, counts_o in self.doc.pieces(busy):
-            if not text:
-                continue
-            if tags:
-                b.insert_with_tags_by_name(b.get_end_iter(), text, *tags)
-            else:
-                b.insert(b.get_end_iter(), text)
-            n = len(text)
-            if hid is not None:
-                self.ranges.append((off, off + n, hid))
-            self.offmap.append((off, n, res, counts, orig, counts_o))
-            off += n
-            res += n if counts else 0
-            orig += n if counts_o else 0
-        b.end_irreversible_action()
-        self._prog = False
-        self.src_plain = False
-        self._hover = None
-        self._align_key = None
-        self._update_left_head()
-
+    # --------------------------------------------------------------- suggestions (Grammarly-style underlines)
     def _iter_at(self, view, x, y):
         bx, by = view.window_to_buffer_coords(Gtk.TextWindowType.WIDGET, int(x), int(y))
         ok, it = view.get_iter_at_location(bx, by)
         return it if ok else None
 
-    def _hunk_at(self, x, y):
-        if not (self.review and self.doc):
-            return None
-        it = self._iter_at(self.src, x, y)
-        if it is None:
-            return None
-        o = it.get_offset()
-        for s, e, hid in self.ranges:
-            if s <= o < e:
-                return hid
+    def _build_sug_popover(self):
+        """One translucent hover card, re-used for every suggestion."""
+        pop = Gtk.Popover(has_arrow=False, autohide=False, position=Gtk.PositionType.BOTTOM)
+        pop.add_css_class("lingo-sugpop")
+        pop.set_parent(self.src)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.sug_old = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.sug_old.add_css_class("lingo-sug-old")
+        self.sug_new = Gtk.Button(focusable=False, tooltip_text="Click to accept")
+        self.sug_new.add_css_class("flat")
+        self.sug_new.add_css_class("lingo-sug-new")
+        self.sug_new_lab = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.sug_new.set_child(self.sug_new_lab)
+        self.sug_new.connect("clicked", lambda *_: self._sug_shown and self.accept_sug(self._sug_shown))
+        row = Gtk.Box(spacing=2)
+        dis = Gtk.Button(label="Dismiss", focusable=False)
+        dis.add_css_class("flat")
+        dis.add_css_class("lingo-sug-act")
+        dis.connect("clicked", lambda *_: self._sug_shown and self.dismiss_sug(self._sug_shown))
+        self.sug_all = Gtk.Button(focusable=False)
+        self.sug_all.add_css_class("flat")
+        self.sug_all.add_css_class("lingo-sug-act")
+        self.sug_all.connect("clicked", lambda *_: self.accept_all())
+        row.append(dis)
+        row.append(self.sug_all)
+        for w in (self.sug_old, self.sug_new, row):
+            box.append(w)
+        pop.set_child(box)
+        m = Gtk.EventControllerMotion()
+        m.connect("enter", lambda *_: self._cancel_hide())
+        m.connect("leave", lambda *_: self._schedule_hide())
+        pop.add_controller(m)
+        self.sug_pop = pop
+        self._sug_shown = None
+
+    def _sug_range(self, sug):
+        b = self.src_buf
+        return b.get_iter_at_mark(sug["ms"]), b.get_iter_at_mark(sug["me"])
+
+    def _sug_at(self, off):
+        for sug in self.sugs:
+            s, e = self._sug_range(sug)
+            if s.get_offset() <= off < e.get_offset():
+                return sug
         return None
 
-    def _on_src_click(self, gesture, n, x, y):
-        hid = self._hunk_at(x, y)
-        if n == 1:
-            self._last_toggle = hid
-            if hid is not None:
-                self.toggle_hunk(hid)
-        elif n == 2:  # double click = dictionary; undo the toggle the first click made
-            if self._last_toggle is not None and self._last_toggle == hid:
-                self.toggle_hunk(hid)
-            self._last_toggle = None
-            self.lookup_at(self.src, x, y)
-
-    def toggle_hunk(self, hid):
-        h = self.doc.hunks[hid]
-        h["on"] = not h["on"]
-        adj = self.src.get_vadjustment()
-        v = adj.get_value()
-        self.render_src()
-        GLib.idle_add(lambda: (adj.set_value(v), False)[1])
-
-    def set_all(self, on):
-        if not self.doc:
+    def _add_sug(self, base, rs, re_, old, new, sent, fixed):
+        b = self.src_buf
+        s, e = b.get_iter_at_offset(base + rs), b.get_iter_at_offset(base + re_)
+        if b.get_text(s, e, False) != old:
             return
-        for h in self.doc.hunks:
-            if not h["ws"]:  # whitespace / line-structure hunks keep their default
-                h["on"] = on
-        self.render_src()
+        ms = b.create_mark(None, s, False)   # typing just before / after the word stays outside it
+        me = b.create_mark(None, e, True)
+        b.apply_tag_by_name("sug", s, e)
+        self.sugs.append({"ms": ms, "me": me, "a": old, "b": new, "sent": sent, "F": fixed, "rs": rs, "re": re_})
 
-    def _on_src_motion(self, _c, x, y):
-        hid = self._hunk_at(x, y)
-        if hid != self._hover:
-            b = self.src_buf
-            b.remove_tag_by_name("hover", b.get_start_iter(), b.get_end_iter())
-            self._hover = hid
-            self.src.set_cursor_from_name("pointer" if hid is not None else "text")
-            if hid is not None:
-                for s, e, h in self.ranges:
-                    if h == hid:
-                        b.apply_tag_by_name("hover", b.get_iter_at_offset(s), b.get_iter_at_offset(e))
-        it = self._iter_at(self.src, x, y)
-        self._align_show(self._key_for_orig(self._buf_to_orig(it.get_offset())) if it else None)
+    def _remove_sug(self, sug):
+        b = self.src_buf
+        if sug in self.sugs:
+            self.sugs.remove(sug)
+        s, e = self._sug_range(sug)
+        b.remove_tag_by_name("sug", s, e)
+        b.remove_tag_by_name("sughl", s, e)
+        b.delete_mark(sug["ms"])
+        b.delete_mark(sug["me"])
+        if self._sug_shown is sug:
+            self._hide_pop()
 
-    def _on_src_key(self, _c, keyval, _code, state):
-        nav = {Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Page_Up, Gdk.KEY_Page_Down,
-               Gdk.KEY_Home, Gdk.KEY_End, Gdk.KEY_Shift_L, Gdk.KEY_Shift_R, Gdk.KEY_Escape, Gdk.KEY_Tab,
-               Gdk.KEY_Control_L, Gdk.KEY_Control_R, Gdk.KEY_Alt_L, Gdk.KEY_Alt_R, Gdk.KEY_Super_L}
-        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK) or keyval in nav:
+    def _clear_sugs(self):
+        for sug in list(self.sugs):
+            self._remove_sug(sug)
+        b = self.src_buf
+        b.remove_tag_by_name("sug", b.get_start_iter(), b.get_end_iter())
+        self._hide_pop()
+        self._update_left_head()
+
+    def _sugs_for_sentence(self, base, sent, fpk):
+        """(Re)create the underlines of one sentence from the correction cache."""
+        fixed = self.fcache.get((fpk, sent))
+        if fixed is None or fixed == sent:
+            return
+        for rs, re_, old, new in sug_hunks(sent, fixed):
+            if (sent, old, new) not in self.dismissed:
+                self._add_sug(base, rs, re_, old, new, sent, fixed)
+
+    def accept_sug(self, sug, refresh=True):
+        s, e = self._sug_range(sug)
+        b = self.src_buf
+        if b.get_text(s, e, False) != sug["a"]:
+            self._remove_sug(sug)
+            return
+        sent = sug["sent"]
+        newsent = sent[:sug["rs"]] + sug["b"] + sent[sug["re"]:]
+        fpk = self._prompt_key("fix", STYLES[self.style_dd.get_selected()])
+        self.fcache.setdefault((fpk, newsent), sug["F"])  # remaining suggestions of the sentence still apply
+        self._remove_sug(sug)
+        self._prog = True
+        b.begin_user_action()                            # Ctrl+Z undoes an accept
+        s, e = b.get_iter_at_offset(s.get_offset()), b.get_iter_at_offset(e.get_offset())
+        off = s.get_offset()
+        b.delete(s, e)
+        b.insert(b.get_iter_at_offset(off), sug["b"])
+        b.end_user_action()
+        self._prog = False
+        if refresh:
+            self.schedule_live(delay=80, typing=False)
+
+    def accept_all(self):
+        fpk = self._prompt_key("fix", STYLES[self.style_dd.get_selected()])
+        for sug in sorted(self.sugs, key=lambda q: -self._sug_range(q)[0].get_offset()):
+            self.fcache[(fpk, sug["F"])] = sug["F"]
+            self.accept_sug(sug, refresh=False)
+        self._update_left_head()
+        self.schedule_live(delay=80, typing=False)
+
+    def dismiss_sug(self, sug):
+        self.dismissed.add((sug["sent"], sug["a"], sug["b"]))
+        self._remove_sug(sug)
+        self._update_left_head()
+
+    def dismiss_all(self):
+        for sug in list(self.sugs):
+            self.dismissed.add((sug["sent"], sug["a"], sug["b"]))
+            self._remove_sug(sug)
+        self._update_left_head()
+
+    # hover card
+    def _show_pop(self, sug):
+        self._hover_id = 0
+        if sug not in self.sugs:
             return False
-        if not self.review:
-            if self.units:  # typing changes the text: sentence links are stale
-                self.units = {}
-                self._align_clear()
-            return False
-        self.commit_review()  # becomes plain editable text; the key then goes to the text view
+        s, e = self._sug_range(sug)
+        esc = GLib.markup_escape_text
+        old, new = sug["a"].strip(), sug["b"].strip()
+        self.sug_old.set_markup(f"<s>{esc(old)}</s>" if old else "")
+        self.sug_new_lab.set_markup(f"<b>{esc(new)}</b>" if new else f"<b>Remove</b> “{esc(old)}”")
+        n = len(self.sugs)
+        self.sug_all.set_label(f"Accept all ({n})")
+        self.sug_all.set_visible(n > 1)
+        r1, r2 = self.src.get_iter_location(s), self.src.get_iter_location(e)
+        x1, y1 = self.src.buffer_to_window_coords(Gtk.TextWindowType.WIDGET, r1.x, r1.y)
+        x2, _y = self.src.buffer_to_window_coords(Gtk.TextWindowType.WIDGET, r2.x, r2.y)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y = x1, y1
+        rect.width = max(8, x2 - x1) if r2.y == r1.y else 40
+        rect.height = r1.height
+        self.sug_pop.set_pointing_to(rect)
+        b = self.src_buf
+        b.remove_tag_by_name("sughl", b.get_start_iter(), b.get_end_iter())
+        b.apply_tag_by_name("sughl", s, e)
+        self._sug_shown = sug
+        self.sug_pop.popup()
         return False
 
-    def _res_offset(self, buf_off):
-        for s, n, r, counts, _o, _co in self.offmap:
-            if s <= buf_off < s + n:
-                return r + (buf_off - s if counts else 0)
-        last = self.offmap[-1] if self.offmap else None
-        return (last[2] + (last[1] if last[3] else 0)) if last else 0
+    def _hide_pop(self):
+        self._cancel_hide()
+        if self._sug_shown is not None:
+            b = self.src_buf
+            b.remove_tag_by_name("sughl", b.get_start_iter(), b.get_end_iter())
+        self._sug_shown = None
+        if self.sug_pop.get_visible():
+            self.sug_pop.popdown()
+        return False
 
+    def _schedule_hide(self):
+        if not self._hide_id:
+            self._hide_id = GLib.timeout_add(380, lambda: (setattr(self, "_hide_id", 0), self._hide_pop())[1])
+
+    def _cancel_hide(self):
+        if self._hide_id:
+            GLib.source_remove(self._hide_id)
+            self._hide_id = 0
+
+    def _on_src_click(self, gesture, n, x, y):
+        it = self._iter_at(self.src, x, y)
+        if n == 2:
+            self.lookup_at(self.src, x, y)
+            return
+        sug = self._sug_at(it.get_offset()) if it is not None else None
+        if sug is not None:
+            if self._hover_id:
+                GLib.source_remove(self._hover_id)
+                self._hover_id = 0
+            self._show_pop(sug)
+
+    def _on_src_motion(self, _c, x, y):
+        it = self._iter_at(self.src, x, y)
+        sug = self._sug_at(it.get_offset()) if it is not None else None
+        if sug is not None:
+            self._cancel_hide()
+            if sug is not self._sug_shown and not self._hover_id:
+                self._hover_id = GLib.timeout_add(200, self._show_pop, sug)
+        else:
+            if self._hover_id:
+                GLib.source_remove(self._hover_id)
+                self._hover_id = 0
+            if self._sug_shown is not None:
+                self._schedule_hide()
+        self.src.set_cursor_from_name("pointer" if sug is not None else "text")
+        self._align_show(self._key_for_orig(it.get_offset()) if it else None)
+
+    def _on_src_key(self, _c, keyval, _code, state):
+        return False
+
+    # user edits
     def _set_src_text(self, text):
         """Programmatic replace of the left text (not a user edit)."""
         self._prog = True
+        self._clear_sugs()
         b = self.src_buf
         b.begin_irreversible_action()
         b.set_text(text)
@@ -1524,92 +1753,32 @@ class LingoWindow(Adw.ApplicationWindow):
 
     def _on_src_insert(self, buf, it, text, _n):
         """User typing / pasting / middle-click / drop into the left pane."""
-        if self._prog:
-            return
-        if not self.review:
-            if self.units:  # text changed: sentence links are stale
-                self.units = {}
-                self._align_clear()
-            return
-        # While edits are shown: keep the edits as currently applied, turn the pane into plain text,
-        # and insert at the matching place.
-        buf.stop_emission_by_name("insert-text")
-        pos = self._res_offset(it.get_offset())
-        GLib.idle_add(self._edit_after_review, pos, pos, text)
+        if not self._prog:
+            GLib.idle_add(self._after_user_edit)
 
     def _on_src_delete(self, buf, start, end):
-        if self._prog:
-            return
-        if not self.review:
-            if self.units:
-                self.units = {}
-                self._align_clear()
-            return
-        buf.stop_emission_by_name("delete-range")
-        a, z = self._res_offset(start.get_offset()), self._res_offset(end.get_offset())
-        GLib.idle_add(self._edit_after_review, min(a, z), max(a, z), "")
+        if not self._prog:
+            GLib.idle_add(self._after_user_edit)
 
-    def _edit_after_review(self, a, z, text):
-        if self.review:
-            self.commit_review()
+    def _after_user_edit(self):
         b = self.src_buf
-        b.begin_user_action()
-        if z > a:
-            b.delete(b.get_iter_at_offset(a), b.get_iter_at_offset(z))
-        if text:
-            b.insert(b.get_iter_at_offset(a), text)
-        b.end_user_action()
-        b.place_cursor(b.get_iter_at_offset(a + len(text)))
-        self.src.grab_focus()
-        return False
-
-    def commit_review(self):
-        """Turn the reviewed text (edits as currently applied) into plain editable text."""
-        if not (self.review and self.doc):
-            return
-        cur = self.src_buf.get_iter_at_mark(self.src_buf.get_insert()).get_offset()
-        newoff = self._res_offset(cur)
-        text = self.doc.resolved()
-        self.review = False
-        self.gen += 1  # stop anything still running on the old text
-        b = self.src_buf
-        self._set_src_text(text)
-        b.place_cursor(b.get_iter_at_offset(min(newoff, len(text))))
-        self.src.set_editable(True)
-        self.src.set_cursor_visible(True)
-        self.src.set_cursor_from_name("text")
-        self.left_spinner.set_visible(False)
-        self.units = {}  # text changed: sentence links no longer valid
-        self.src_plain = True
-        self._align_clear()
+        for sug in list(self.sugs):  # an edit inside an underlined word removes that suggestion
+            s, e = self._sug_range(sug)
+            if b.get_text(s, e, False) != sug["a"]:
+                self._remove_sug(sug)
+        if self.units:  # sentence links are stale until the next update
+            self.units = {}
+            self._align_clear()
         self._update_left_head()
-        self.src.grab_focus()
-
-    def commit_review_to_original(self):
-        if self.review and self.doc:
-            for h in self.doc.hunks:
-                h["on"] = False
-            self.commit_review()
+        self.schedule_live()
+        return False
 
     # --------------------------------------------------------------- sentence highlighting (left <-> right)
     def _buf_to_orig(self, o):
-        if self.src_plain:
-            return o
-        for s, n, _r, _c, org, co in self.offmap:
-            if s <= o < s + n:
-                return org + (o - s if co else 0)
-        return -1
+        return o
 
     def _orig_to_buf(self, o):
-        if self.src_plain:
-            return o
-        best = None
-        for s, n, _r, _c, org, co in self.offmap:
-            if co and org <= o < org + n:
-                return s + (o - org)
-            if co and org > o and best is None:
-                best = s
-        return best if best is not None else self.src_buf.get_char_count()
+        return o
 
     def _key_for_orig(self, o):
         """Finest unit that the right pane has a range for and that contains original offset o."""
@@ -1848,8 +2017,11 @@ class LingoWindow(Adw.ApplicationWindow):
             text = text[: self.app.cfg["max_chars"]]
             self.toast(f"Selection truncated to {self.app.cfg['max_chars']} characters")
         self.gen += 1
-        self.review = False
-        self.doc = None
+        if self._live_id:
+            GLib.source_remove(self._live_id)
+            self._live_id = 0
+        self._last_text = None
+        self._live_ready = False
         self.src.set_editable(True)
         self.src.set_cursor_visible(True)
         self._set_src_text(text)
@@ -1858,8 +2030,7 @@ class LingoWindow(Adw.ApplicationWindow):
             self.run()
         else:
             self.src.grab_focus()
-            self.status.set_text("Type or paste English or 中文 on the left, then Ctrl+Enter" if not text
-                                 else "Ctrl+Enter to run")
+            self.status.set_text("Type or paste English or 中文 on the left" if not text else "▶ to run")
 
     # --------------------------------------------------------------- inference
     def _status(self, gen, msg):
@@ -1868,94 +2039,382 @@ class LingoWindow(Adw.ApplicationWindow):
         GLib.idle_add(lambda: (self.gen == gen and self.status.set_text(msg), False)[1])
 
     def run(self):
-        text = self.left_text().strip()
-        if not text:
-            return
+        """▶ / new selection / settings change: update everything now (cached parts are reused)."""
+        self.refresh(live=False)
+
+    # --------------------------------------------------------------- live engine
+    def _prompt_key(self, kind, style):
+        c = self.app.cfg
+        return (kind, style, c.get("correct_level") if kind == "fix" else "", c.get("writer"), c.get("field"),
+                c.get("glossary"))
+
+    def schedule_live(self, delay=None, typing=True):
+        """Called after every edit: update ~0.7 s after typing stops (only what changed)."""
         cfg = self.app.cfg
-        self.gen += 1
-        gen = self.gen
+        if typing:
+            self._last_edit = time.monotonic()
+        if self._live_id:
+            GLib.source_remove(self._live_id)
+            self._live_id = 0
+        if not cfg.get("live", True):
+            self.status.set_text("Edited · ▶ to update")
+            return
+        self._live_id = GLib.timeout_add(int(delay or cfg.get("live_delay_ms", 700)), self._live_fire)
+
+    def _live_fire(self):
+        self._live_id = 0
+        self.refresh(live=True)
+        return False
+
+    def _plan_chunks(self, text, limit):
+        chunks, off = [], 0
+        for ci, c in enumerate(split_chunks(text, limit)):
+            t = c["text"]
+            segs_src = segment_chunk(t) if t.strip() else []
+            chunks.append({"ci": ci, "off": off, "text": t, "sep": c["sep"], "segs_src": segs_src,
+                           "sents": [(s, e) for kd, s, e in segs_src if kd == "sent"], "t": None})
+            off += len(t) + len(c["sep"])
+        return chunks
+
+    def refresh(self, live=False):
+        cfg = self.app.cfg
+        text = self.src_text()
+        if self._gram_id:
+            GLib.source_remove(self._gram_id)
+            self._gram_id = 0
+        if self._live_id:
+            GLib.source_remove(self._live_id)
+            self._live_id = 0
+        if not text.strip():
+            self.gen += 1
+            self._clear_sugs()
+            self.card_main.set_text("")
+            self._last_text = None
+            self._busy.clear()
+            self._update_left_head()
+            return
+        same_text = text == self._last_text
+        if not same_text:
+            self.gen += 1      # cancels requests for the old text (translation and grammar)
+        self.fgen += 1
+        gen, fgen = self.gen, self.fgen
+        self._last_text = text
         forced = MODES[self.mode_dd.get_selected()][0]
         mode = detect_mode(text) if forced == "auto" else forced
         if mode == "en" and not cfg["correct"] and forced == "auto":
             mode = "en2zh" if cfg["meaning"] else "en"
-        self.mode = mode
-        style = STYLES[self.style_dd.get_selected()]
-        self._reset_right(mode)
-        self.units = align_units(text, int(cfg["chunk_chars"]))
-        self.src_plain = True
+        if mode != self.mode or not self._live_ready:
+            self.mode = mode
+            self._reset_right(mode)
+            self._rprev = {}
+            self._live_ready = True
         if self.grammar_sw.get_active() != bool(cfg["correct"]):
             self.grammar_sw.set_active(bool(cfg["correct"]))
-        self.doc = Doc(text, int(cfg["chunk_chars"]))
-        self.review = False
+        style = STYLES[self.style_dd.get_selected()]
+        limit = int(cfg["chunk_chars"])
+        tkind = "en" if mode == "zh" else ("zh" if mode == "en2zh" or (mode == "en" and cfg["meaning"]) else None)
         do_fix = mode == "en" and cfg["correct"]
+        self.units = align_units(text, limit)
+        chunks = self._plan_chunks(text, limit)
+
+        # translation: reuse cached sentences; only changed sentences (or whole changed paragraphs) go out
+        tjobs, tsys, tpk = [], None, None
+        if tkind and not (same_text and self.rkind == tkind and self.rchunks and "t" in self._busy):
+            tsys = meaning_prompt(cfg) if tkind == "zh" else to_en_prompt(style, cfg)
+            tpk = self._prompt_key(tkind, style)
+            for ch in chunks:
+                if not ch["text"].strip():
+                    continue
+                sents = [ch["text"][s:e] for s, e in ch["sents"]]
+                parts = [self.tcache.get((tpk, s)) for s in sents]
+                if sents and all(p is not None for p in parts):
+                    ch["t"] = ("done", parts)
+                elif (tpk, ch["text"]) in self.ccache:
+                    ch["t"] = ("raw", self.ccache[(tpk, ch["text"])])
+                else:
+                    miss = [i for i, p in enumerate(parts) if p is None]
+                    if 1 < len(sents) and len(miss) < len(sents) and len(miss) <= max(1, len(sents) // 3):
+                        ch["t"] = ("partial", parts)
+                        tjobs.append(("partial", ch, miss))
+                    else:  # new paragraph or the idea changed a lot: translate the paragraph as a whole
+                        ch["t"] = ("pending", self._rprev.get(ch["ci"]))
+                        tjobs.append(("full", ch, None))
+            self.rchunks, self.rkind, self._tpk = chunks, tkind, tpk
+            self._render_right()
+        elif not tkind:
+            self.rchunks, self.rkind = [], None
+
+        # grammar: underlines from cache now; check new sentences (not the one being typed)
+        fjobs, fsys, fpk = [], None, None
+        self._clear_sugs()
         if do_fix:
-            self.review = True
-            self.src.set_editable(True)  # editing / pasting turns the shown result into plain text
-            self.src.set_cursor_visible(True)
-            self.render_src(busy=self.doc.work()[0] if self.doc.work() else -1)
+            fsys = fix_prompt(style, cfg)
+            fpk = self._prompt_key("fix", style)
+            cur = self.src_buf.get_iter_at_mark(self.src_buf.get_insert()).get_offset()
+            typing = live and (time.monotonic() - self._last_edit) < cfg.get("grammar_idle_ms", 1800) / 1000
+            deferred = False
+            for ch in chunks:
+                todo = []
+                for si, (s, e) in enumerate(ch["sents"]):
+                    sent = ch["text"][s:e]
+                    base = ch["off"] + s
+                    if (fpk, sent) in self.fcache:
+                        self._sugs_for_sentence(base, sent, fpk)
+                    elif typing and base <= cur <= base + len(sent) + 1:
+                        deferred = True   # still being written: check it when typing pauses longer
+                    else:
+                        todo.append(si)
+                if todo:
+                    fjobs.append((ch, todo))
+            if deferred:
+                wait = cfg.get("grammar_idle_ms", 1800) - int((time.monotonic() - self._last_edit) * 1000)
+                self._gram_id = GLib.timeout_add(max(200, wait), self._gram_fire)
+        self._update_left_head()
+
+        if not tjobs and not fjobs:
+            if not self._busy:
+                self._finish(gen, 0, 0.0)
+            return
+        if tjobs:
+            self._busy.add("t")
+            self.card_main.busy(True)
+        if fjobs:
+            self._busy.add("f")
             self.left_spinner.set_visible(True)
             self.left_spinner.set_spinning(True)
-            self.edit_count.set_text("checking…")
-        else:
-            self.src.set_editable(True)
-            self.src.set_cursor_visible(True)
-            self._set_src_text(text)
             self._update_left_head()
-        jobs = []
-        if do_fix:
-            jobs.append(("fix", fix_prompt(style, cfg), None))
-        if mode == "en" and cfg["meaning"]:
-            jobs.append(("zh", meaning_prompt(cfg), self.card_main))
-        if mode == "en2zh":
-            jobs.append(("zh", meaning_prompt(cfg), self.card_main))
-        if mode == "zh":
-            jobs.append(("en", to_en_prompt(style, cfg), self.card_main))
-            if cfg["alternatives"] == "always":
-                self.card_alt.set_visible(True)
-                jobs.append(("alts", alts_prompt(style, "zh"), self.card_alt))
-        for _k, _p, card in jobs:
-            if card is not None:
-                card.busy(True)
         self.app.touch()
-        threading.Thread(target=self._worker, args=(gen, jobs, text, style), daemon=True).start()
+        n0 = getattr(self.app.server, "n_req", 0)
+        what = []
+        if tjobs:
+            ns = sum(len(m) if k == "partial" else len(c["sents"]) for k, c, m in tjobs)
+            what.append(f"{ns} sentence{'s' if ns != 1 else ''} to translate")
+        if fjobs:
+            nf = sum(len(t) for _c, t in fjobs)
+            what.append(f"{nf} to check")
+        self._status(gen, "Working · " + " · ".join(what))
+        threading.Thread(target=self._live_worker,
+                         args=(gen, fgen, tjobs, tsys, tpk, tkind, fjobs, fsys, fpk, n0), daemon=True).start()
 
-    def _worker(self, gen, jobs, text, style):
+    def _gram_fire(self):
+        self._gram_id = 0
+        self.refresh(live=True)
+        return False
+
+    def _render_right(self):
+        """Rebuild the right pane from the per-chunk states (cheap; called on every update)."""
+        self._rrender_id = 0
+        chunks, kind = self.rchunks, self.rkind
+        if not kind:
+            return False
+        joiner = " " if kind == "en" else ""
+        todo = [c for c in chunks if c["text"].strip()]
+        parts, k = [], 0
+        for ch in chunks:
+            if not ch["text"].strip():
+                continue
+            k += 1
+            st = ch["t"] or ("pending", None)
+            if st[0] in ("done", "partial"):
+                parts += build_segs(ch["text"], ch["segs_src"], st[1], joiner, ch["ci"])
+            elif st[0] == "raw":
+                parts.append((st[1], (ch["ci"], -1), None))
+            elif st[0] == "stream":
+                parts.append((st[1] or "…", None, "pending"))
+            else:
+                parts.append((st[1] or "…", None, "pending"))
+            sep = ch["sep"]
+            sep = "\n\n" if "\n\n" in sep else ("\n" if "\n" in sep else (" " if kind == "en" and sep else ""))
+            if sep and k < len(todo):
+                parts.append((sep, None, None))
+        self._align_key = None
+        self.card_main.render(parts)
+        return False
+
+    def _render_right_soon(self):
+        if not self._rrender_id:
+            self._rrender_id = GLib.timeout_add(120, self._render_right)
+
+    def _live_worker(self, gen, fgen, tjobs, tsys, tpk, tkind, fjobs, fsys, fpk, n0):
         app = self.app
         try:
             app.server.ensure(lambda m: self._status(gen, m))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self._status(gen, f"Error: {e}")
-            GLib.idle_add(lambda: self._all_idle() and False)
+            GLib.idle_add(lambda: (self._busy.clear(), self._all_idle(), False)[2])
             return
         t0 = time.time()
-        rates, progress = {}, {}
-        threads = [threading.Thread(target=self._job, args=(gen, j, text, rates, progress), daemon=True)
-                   for j in jobs]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
-        if self.gen != gen:
-            return
-        r = rates.get("fix") or rates.get("en") or rates.get("zh")
-        msg = f"{app.cfg['model_label']} · GPU · {time.time() - t0:.1f} s"
-        if r:
-            msg += f" · {r:.0f} tok/s"
-        msg += f" · unloads after {app.cfg['sleep_seconds'] // 60} min idle"
-        self._status(gen, msg)
-
-        def after():
-            if self.gen != gen:
-                return False
-            self._all_idle()
-            if self.mode == "en" and (app.cfg["alternatives"] == "always" or os.environ.get("LINGO_TEST_REWRITE")):
-                self.run_alts()
-                return False
-            self._test_hooks()
-            return False
-
-        GLib.idle_add(after)
+        rates = {}
+        th = []
+        if tjobs:
+            th.append(threading.Thread(target=self._translate_jobs, args=(gen, tjobs, tsys, tpk, tkind, rates),
+                                       daemon=True))
+        if fjobs:
+            th.append(threading.Thread(target=self._fix_jobs, args=(gen, fgen, fjobs, fsys, fpk, rates),
+                                       daemon=True))
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        nreq = getattr(app.server, "n_req", 0) - n0
+        kinds = ({"t"} if tjobs else set()) | ({"f"} if fjobs else set())
+        GLib.idle_add(self._finish, gen, nreq, time.time() - t0, rates.get("t") or rates.get("f"), kinds)
         app.touch()
+
+    def _translate_jobs(self, gen, tjobs, tsys, tpk, tkind, rates):
+        srv = self.app.server
+        cancelled = lambda: self.gen != gen  # noqa: E731
+        joiner = " " if tkind == "en" else ""
+        try:
+            queue = list(tjobs)
+            while queue:
+                kind, ch, miss = queue.pop(0)
+                if cancelled():
+                    return
+                text = ch["text"]
+                sents = [text[s:e] for s, e in ch["sents"]]
+                if kind == "partial":
+                    sub = [sents[i] for i in miss]
+                    if len(sub) == 1:
+                        prompt, user = tsys + context_rule(text), sub[0]
+                    else:
+                        prompt = numbered_prompt(tsys + context_rule(text), len(sub))
+                        user = "\n".join(f"{n}. {s}" for n, s in enumerate(sub, 1))
+                    out, rates["t"] = srv.complete(prompt, user, cancelled, est_tokens(" ".join(sub)) * 3 + 64)
+                    if cancelled():
+                        return
+                    got = [clean_model_text(out, sub[0])] if len(sub) == 1 else parse_numbered(out.strip(), len(sub))
+                    if not got or not all(g.strip() for g in got):
+                        queue.insert(0, ("full", ch, None))  # could not map: redo the paragraph
+                        continue
+                    parts = list(ch["t"][1])
+                    for i, g in zip(miss, got):
+                        self.tcache[(tpk, sents[i])] = g.strip()
+                        parts[i] = g.strip()
+                    ch["t"] = ("done", parts)
+                else:
+                    multi = 1 < len(sents) <= 60
+                    if multi:
+                        prompt = numbered_prompt(tsys, len(sents))
+                        user = "\n".join(f"{n}. {s}" for n, s in enumerate(sents, 1))
+                    else:
+                        prompt, user = tsys, (sents[0] if sents else text)
+                    buf = []
+                    prev = ch["t"][1] if ch["t"] and ch["t"][0] == "pending" else None
+
+                    def tok(p, buf=buf, ch=ch):
+                        buf.append(p)
+                        shown = re.sub(r"(?m)^\s*\d+[.)]\s*", "", "".join(buf)) if multi else "".join(buf)
+                        ch["t"] = ("stream", shown if len(shown) > 12 or not prev else prev)
+                        GLib.idle_add(lambda: (self.gen == gen and self._render_right_soon(), False)[1])
+
+                    rates["t"] = srv.stream(prompt, user, tok, cancelled, est_tokens(text) * 3 + 64 * len(sents))
+                    if cancelled():
+                        return
+                    raw = "".join(buf).strip()
+                    parts = parse_numbered(raw, len(sents)) if multi else (
+                        [clean_model_text(raw, sents[0])] if len(sents) == 1 else None)
+                    if parts:
+                        for s, p in zip(sents, parts):
+                            self.tcache[(tpk, s)] = p.strip()
+                        ch["t"] = ("done", [p.strip() for p in parts])
+                    else:  # the model merged / split sentences: keep its lines, link the whole paragraph
+                        raw = re.sub(r"(?m)^\s*\d+[.)、:：]\s*", "", raw) if multi else raw
+                        nl = "\n" if "\n" in text else joiner
+                        raw = clean_model_text(nl.join(ln.strip() for ln in raw.splitlines() if ln.strip()), text)
+                        self.ccache[(tpk, text)] = raw
+                        ch["t"] = ("raw", raw)
+
+                def show(ch=ch):
+                    if self.gen != gen:
+                        return False
+                    st = ch["t"]
+                    if st[0] == "done":
+                        self._rprev[ch["ci"]] = " ".join(st[1]) if joiner else "".join(st[1])
+                    elif st[0] == "raw":
+                        self._rprev[ch["ci"]] = st[1]
+                    self._render_right()
+                    return False
+                GLib.idle_add(show)
+        except Exception as e:  # noqa: BLE001
+            self._status(gen, f"Error: {e}")
+
+    def _fix_jobs(self, gen, fgen, fjobs, fsys, fpk, rates):
+        srv = self.app.server
+        cancelled = lambda: self.gen != gen or self.fgen != fgen  # noqa: E731
+        try:
+            for ch, todo in fjobs:
+                if cancelled():
+                    return
+                sents = [ch["text"][ch["sents"][i][0]:ch["sents"][i][1]] for i in todo]
+                if len(sents) == 1:
+                    out, rates["f"] = srv.complete(fsys, sents[0], cancelled, est_tokens(sents[0]) * 2 + 64)
+                    got = [clean_model_text(out, sents[0])]
+                else:
+                    user = "\n".join(f"{n}. {s}" for n, s in enumerate(sents, 1))
+                    out, rates["f"] = srv.complete(numbered_fix_prompt(fsys, len(sents)), user, cancelled,
+                                                   est_tokens(user) * 2 + 32 * len(sents))
+                    got = parse_numbered(out.strip(), len(sents))
+                    if got is None:  # numbering lost: check the sentences one by one
+                        got = []
+                        for s in sents:
+                            if cancelled():
+                                return
+                            o, rates["f"] = srv.complete(fsys, s, cancelled, est_tokens(s) * 2 + 64)
+                            got.append(clean_model_text(o, s))
+                if cancelled():
+                    return
+                for s, g in zip(sents, got):
+                    g = (g or "").strip()
+                    ratio = len(g) / max(len(s), 1)
+                    self.fcache[(fpk, s)] = g if g and 0.45 < ratio < 1.8 else s  # off the rails: no change
+
+                def show(ch=ch, todo=todo):
+                    if self.gen != gen or self.fgen != fgen:
+                        return False
+                    now = self.src_text()
+                    for i in todo:
+                        s, e = ch["sents"][i]
+                        sent, base = ch["text"][s:e], ch["off"] + s
+                        if now[base:base + len(sent)] == sent:
+                            self._sugs_for_sentence(base, sent, fpk)
+                    self._update_left_head()
+                    return False
+                GLib.idle_add(show)
+        except Exception as e:  # noqa: BLE001
+            self._status(gen, f"Error: {e}")
+
+    def _finish(self, gen, nreq, secs, rate=None, kinds=None):
+        if self.gen != gen:
+            return False
+        if kinds is None:
+            self._busy.clear()
+        else:
+            self._busy -= kinds
+        if "t" not in self._busy:
+            self.card_main.busy(False)
+        if "f" not in self._busy:
+            self.left_spinner.set_visible(False)
+        self._update_left_head()
+        if self._busy:
+            return False
+        app = self.app
+        if nreq:
+            msg = f"{app.cfg['model_label']} · {nreq} request{'s' if nreq != 1 else ''} · {secs:.1f} s"
+            if rate:
+                msg += f" · {rate:.0f} tok/s"
+        else:
+            msg = f"{app.cfg['model_label']} · up to date (cached)"
+        msg += f" · unloads after {app.cfg['sleep_seconds'] // 60} min idle"
+        self.status.set_text(msg)
+        if os.environ.get("LINGO_TEST"):
+            print(f"lingo: finish requests={nreq} secs={secs:.2f} total_req={getattr(app.server, 'n_req', 0)}",
+                  flush=True)
+        if self.mode == "en" and app.cfg["alternatives"] == "always" and not getattr(self, "_alts_done", None) == gen:
+            self._alts_done = gen
+            self.run_alts()
+        GLib.idle_add(self._test_hooks)
+        return False
 
     def _all_idle(self):
         for c in (self.card_main, self.card_alt):
@@ -1964,125 +2423,30 @@ class LingoWindow(Adw.ApplicationWindow):
         self._update_left_head()
         return True
 
-    def _progress(self, gen, progress, kind, i, n):
-        progress[kind] = (i, n)
-        names = {"fix": "checking", "zh": "中文", "en": "translating", "alts": "alternatives"}
-        parts = [f"{names[k]} {a}/{b}" for k, (a, b) in progress.items() if b > 1 and a <= b]
-        if parts:
-            self._status(gen, "Working · " + " · ".join(parts))
-        else:
-            self._status(gen, "Working…")
-
     def _job(self, gen, job, text, rates, progress):
+        """Rewrite button only (alternative versions)."""
         kind, sys_p, card = job
         srv = self.app.server
         cancelled = lambda: self.gen != gen  # noqa: E731
         try:
-            if kind == "fix":
-                work = self.doc.work()
-                doc = self.doc
-                for k, i in enumerate(work):
-                    if cancelled():
-                        return
-                    self._progress(gen, progress, kind, k + 1, len(work))
-                    GLib.idle_add(lambda i=i: (self.gen == gen and self.render_src(busy=i), False)[1])
-                    chunk = doc.chunks[i]["text"]
-                    out, rates[kind] = srv.complete(sys_p, chunk, cancelled, est_tokens(chunk) * 2 + 128)
-                    fixed = clean_model_text(out, chunk)
-                    ratio = len(fixed) / max(len(chunk), 1)
-                    if not fixed or ratio > 1.8 or ratio < 0.45:  # model went off the rails: keep original
-                        fixed = chunk
-                        doc.chunks[i]["err"] = "skipped (unreliable output)"
+            out, rates[kind] = srv.complete(sys_p, text, cancelled, est_tokens(text) * 4 + 200)
 
-                    def apply(i=i, fixed=fixed, k=k):
-                        if self.gen != gen:
-                            return False
-                        doc.set_fixed(i, fixed)
-                        self.render_src(busy=work[k + 1] if k + 1 < len(work) else -1)
-                        return False
-
-                    GLib.idle_add(apply)
-            elif kind in ("zh", "en"):
-                limit = int(self.app.cfg["chunk_chars"])
-                work = split_chunks(text, limit)
-                todo = [c for c in work if c["text"].strip()]
-                k = 0
-                GLib.idle_add(lambda: (self.gen == gen and card.set_text(""), False)[1])
-                for ci, c in enumerate(work):
-                    if cancelled():
-                        return
-                    if c["text"].strip():
-                        k += 1
-                        self._progress(gen, progress, kind, k, len(todo))
-                        segs_src = segment_chunk(c["text"])
-                        sents = [c["text"][s:e] for kd, s, e in segs_src if kd == "sent"]
-                        multi = 1 < len(sents) <= 60
-                        if multi:
-                            prompt = numbered_prompt(sys_p, len(sents))
-                            user = "\n".join(f"{n}. {s}" for n, s in enumerate(sents, 1))
-                        else:
-                            prompt, user = sys_p, (sents[0] if sents else c["text"])
-                        GLib.idle_add(lambda: (self.gen == gen and card.begin_tail(), False)[1])
-                        out = []
-
-                        def tok(p, out=out):
-                            out.append(p)
-                            GLib.idle_add(lambda p=p: (self.gen == gen and card.append_text(p, "pending"), False)[1])
-
-                        rates[kind] = srv.stream(prompt, user, tok, cancelled, est_tokens(c["text"]) * 3 + 64 * len(sents))
-                        raw = "".join(out).strip()
-                        joiner = " " if kind == "en" else ""
-                        parts = parse_numbered(raw, len(sents)) if multi else (
-                            [clean_model_text(raw, sents[0])] if len(sents) == 1 else None)
-                        if parts:
-                            # rebuild with the source layout: line breaks, bullets/numbers, indentation
-                            segs, si, prev = [], 0, None
-                            for kd, s, e in segs_src:
-                                if kd == "sent":
-                                    if prev == "sent" and joiner:  # e.g. 。 directly followed by a sentence
-                                        segs.append((joiner, None))
-                                    segs.append((parts[si].strip(), (ci, si)))
-                                    si += 1
-                                elif kd == "gap":
-                                    nxt = next((k2 for k2, _a, _b in segs_src[segs_src.index((kd, s, e)) + 1:]
-                                                if k2 != "gap"), None)
-                                    segs.append((joiner if nxt == "sent" and prev == "sent" else "", None))
-                                    if segs[-1][0]:
-                                        kd = "joined"
-                                else:  # 'nl' / 'mark' copied verbatim
-                                    segs.append((c["text"][s:e], None))
-                                prev = kd
-                        else:  # the model merged/split sentences: keep its lines, link the whole chunk
-                            raw = re.sub(r"(?m)^\s*\d+[.)、:：]\s*", "", raw) if multi else raw
-                            nl = "\n" if "\n" in c["text"] else joiner
-                            raw = nl.join(ln.strip() for ln in raw.splitlines() if ln.strip())
-                            segs = [(clean_model_text(raw, c["text"]), (ci, -1))]
-                        GLib.idle_add(lambda segs=segs: (self.gen == gen and card.replace_tail(segs), False)[1])
-                    sep = "\n\n" if "\n\n" in c["sep"] else ("\n" if "\n" in c["sep"] else (" " if kind == "en" and c["sep"] else ""))
-                    if sep and k < len(todo) and c["text"].strip():
-                        GLib.idle_add(lambda s=sep: (self.gen == gen and card.append_text(s), False)[1])
-                GLib.idle_add(lambda: (self.gen == gen and card.busy(False), False)[1])
-            elif kind == "alts":
-                self._progress(gen, progress, kind, 1, 1)
-                out, rates[kind] = srv.complete(sys_p, text, cancelled, est_tokens(text) * 4 + 200)
-
-                def show():
-                    if self.gen != gen:
-                        return False
-                    card.busy(False)
-                    items = parse_versions(out)
-                    if len(items) >= 2:
-                        card.clean_text = "\n".join(en for en, _ in items)
-                        card.show_options(items, self.copy)
-                    else:
-                        card.set_text(out.strip())
-                    self._status(gen, f"{len(items) if len(items) >= 2 else 'Rewrite'} versions · click one to copy")
-                    if os.environ.get("LINGO_TEST_REWRITE"):
-                        print(f"lingo: rewrites parsed={len(items)} raw={out[:160]!r}", flush=True)
-                        self._test_hooks()
+            def show():
+                if self.gen != gen:
                     return False
+                card.busy(False)
+                items = parse_versions(out)
+                if len(items) >= 2:
+                    card.clean_text = "\n".join(en for en, _ in items)
+                    card.show_options(items, self.copy)
+                else:
+                    card.set_text(out.strip())
+                self._status(gen, f"{len(items) if len(items) >= 2 else 'Rewrite'} versions · click one to copy")
+                if os.environ.get("LINGO_TEST_REWRITE"):
+                    print(f"lingo: rewrites parsed={len(items)} raw={out[:160]!r}", flush=True)
+                return False
 
-                GLib.idle_add(show)
+            GLib.idle_add(show)
         except Exception as e:  # noqa: BLE001
             self._status(gen, f"Error: {e}")
             if card is not None:
@@ -2123,34 +2487,67 @@ class LingoWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _live_test_stage(self):
+        """Scripted user actions for tests; True while waiting for the update they trigger."""
+        env = os.environ
+        st = getattr(self, "_t_stage", 0)
+        if env.get("LINGO_TEST_SUGS") or st == 0:
+            print("lingo: sugs:", [(q["a"], q["b"]) for q in self.sugs], flush=True)
+        if st == 0 and env.get("LINGO_TEST_HOVER") and self.sugs:
+            self._t_stage = st = 1
+            self._show_pop(self.sugs[0])
+            path = env["LINGO_TEST_HOVER"]
+
+            def snap_pop():
+                print(f"lingo: hover card visible={self.sug_pop.get_visible()} "
+                      f"old={self.sug_old.get_text()!r} new={self.sug_new_lab.get_text()!r} "
+                      f"focus_in_text={self.src.has_focus()}", flush=True)
+                save_snapshot(self.sug_pop, path)
+                save_snapshot(self, path.replace(".png", "_win.png"))
+                return False
+            GLib.timeout_add(700, snap_pop)
+        if st in (0, 1) and env.get("LINGO_TEST_EDIT"):
+            old, new = env["LINGO_TEST_EDIT"].split("=>", 1)
+            txt = self.src_text()
+            i = txt.find(old)
+            if i >= 0:
+                self._t_stage = 2
+                self._t_req0 = getattr(self.app.server, "n_req", 0)
+                b = self.src_buf
+                print(f"lingo: test edit {old!r} -> {new!r} at {i}", flush=True)
+                b.delete_interactive(b.get_iter_at_offset(i), b.get_iter_at_offset(i + len(old)), True)
+                b.insert_interactive(b.get_iter_at_offset(i), new, -1, True)
+                b.place_cursor(b.get_end_iter())  # cursor away from the edit, like moving on
+                self._last_edit = 0  # pretend typing paused long enough for grammar too
+                return True
+        if st == 2:
+            self._t_stage = st = 3
+            print(f"lingo: after edit: requests={getattr(self.app.server, 'n_req', 0) - self._t_req0}", flush=True)
+            print("lingo: after edit left :", repr(self.src_text()[:200]), flush=True)
+        if st in (0, 1, 3) and env.get("LINGO_TEST_ACCEPT") and self.sugs and not getattr(self, "_t_acc", False):
+            self._t_acc = True
+            self._t_stage = 4
+            q = self.sugs[0]
+            self._t_req0 = getattr(self.app.server, "n_req", 0)
+            print(f"lingo: accept {q['a']!r} -> {q['b']!r}", flush=True)
+            self.accept_sug(q)
+            return True
+        if st == 4:
+            self._t_stage = 5
+            print(f"lingo: after accept: requests={getattr(self.app.server, 'n_req', 0) - self._t_req0} "
+                  f"sugs={len(self.sugs)}", flush=True)
+            print("lingo: after accept left:", repr(self.src_text()[:200]), flush=True)
+        return False
+
     # --------------------------------------------------------------- test hooks
     def _test_hooks(self):
-        """Env-driven test aids. LINGO_SNAPSHOT=/x.png renders the window after a run;
-        LINGO_TEST_TOGGLE=1 undoes the first edit and prints the resolved text."""
-        if os.environ.get("LINGO_TEST_TOGGLE") and self.doc and self.doc.real_hunks():
-            first = next(i for i, h in enumerate(self.doc.hunks) if not h["ws"])
-            print("lingo: resolved(all)  :", repr(self.doc.resolved()[:300]), flush=True)
-            self.toggle_hunk(first)
-            print("lingo: resolved(undo1):", repr(self.doc.resolved()[:300]), flush=True)
-            print("lingo: left_text      :", repr(self.left_text()[:300]), flush=True)
+        """Env-driven test aids (called after every update). LINGO_SNAPSHOT=/x.png renders the window;
+        LINGO_TEST_SUGS=1 prints the suggestions; LINGO_TEST_EDIT="old=>new" edits the text like a user and
+        reports what the live update re-sent; LINGO_TEST_ACCEPT=1 accepts the first suggestion;
+        LINGO_TEST_HOVER=/x.png opens the hover card of the first suggestion and renders it."""
+        if self._live_test_stage():
+            return False  # a scripted edit is in progress: wait for the next update
         z = os.environ.get("LINGO_TEST_ZOOM")
-        paste = os.environ.get("LINGO_TEST_PASTE")
-        if paste and self.review and self.doc and not getattr(self, "_t_paste", False):
-            self._t_paste = True
-            b = self.src_buf
-            print("lingo: paste: shown result :", repr(self.doc.resolved()[:200]), flush=True)
-            it = b.get_start_iter()
-            it.forward_to_line_end()  # paste at end of the first line, as GTK paste does (interactive)
-            b.insert_interactive(it, paste, -1, True)
-            s, e = b.get_start_iter(), b.get_start_iter()
-            e.forward_chars(3)
-            b.delete_interactive(s, e, True)  # then delete the first 3 characters (Backspace-like)
-
-            def report():
-                print(f"lingo: paste: review={self.review} editable={self.src.get_editable()}", flush=True)
-                print("lingo: paste: left_text    :", repr(self.left_text()[:240]), flush=True)
-                return False
-            GLib.timeout_add(300, report)
         if z:
             for _ in range(abs(int(z))):
                 self.app.zoom(1 if int(z) > 0 else -1)
@@ -2173,7 +2570,7 @@ class LingoWindow(Adw.ApplicationWindow):
             self.grammar_sw.set_active(False)
             return False
         if getattr(self, "_t_gram", False):
-            print(f"lingo: after grammar off: mode={self.mode} review={self.review} "
+            print(f"lingo: after grammar off: mode={self.mode} sugs={len(self.sugs)} "
                   f"left={self.src_text()[:60]!r} right={self.card_main.clean_text[:40]!r}", flush=True)
         a = os.environ.get("LINGO_TEST_ALIGN")  # hover the n-th left sentence (through real coordinates)
         if os.environ.get("LINGO_TEST_PRINT"):
@@ -2209,11 +2606,10 @@ class LingoWindow(Adw.ApplicationWindow):
             if i >= 0:
                 x, y = self._xy_of(view, i + 1)
                 if view is self.src:
-                    before = self.doc.resolved() if self.doc else ""
+                    before = self.src_text()
                     self._on_src_click(None, 1, x, y)
                     self._on_src_click(None, 2, x, y)
-                    after = self.doc.resolved() if self.doc else ""
-                    print(f"lingo: double-click left text unchanged={before == after}", flush=True)
+                    print(f"lingo: double-click left text unchanged={before == self.src_text()}", flush=True)
                 else:
                     self.lookup_at(view, x, y)
                 delay = 4000
@@ -2262,9 +2658,11 @@ class Prefs(Adw.PreferencesDialog):
         # -- General
         page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
         g = Adw.PreferencesGroup(title="English input")
-        g.add(self._switch("Correct grammar", "Show edits in place in the left pane", "correct"))
+        g.add(self._switch("Correct grammar", "Underline problems; hover to see the fix", "correct"))
         g.add(self._combo("Correction strength", "From real errors only to native-sounding",
                           "correct_level", CORRECT_LEVELS))
+        g.add(self._switch("Live update while typing",
+                           "Re-translates / re-checks only the sentences you change", "live"))
         g.add(self._switch("Chinese meaning", "Faithful 中文 translation of what you wrote", "meaning"))
         g.add(self._switch("Dictionary: meaning in this sentence",
                            "Double-click a word: also ask the local model what it means here", "dict_context"))
@@ -2376,6 +2774,8 @@ class Prefs(Adw.PreferencesDialog):
                 win.apply_layout()
             if key == "style":
                 win.style_dd.set_selected(STYLES.index(value))
+            if key in ("correct", "correct_level", "meaning", "glossary", "writer", "field") and win.src_text().strip():
+                win.run()  # caches are keyed by these settings, so only what they affect is redone
 
     def _switch(self, title, subtitle, key):
         r = Adw.SwitchRow(title=title, active=bool(self.app.cfg.get(key)))
@@ -2514,7 +2914,7 @@ class LingoApp(Adw.Application):
                 "To add one, edit \"shortcuts\" in " + CONFIG_PATH.replace(HOME, "~") + ", e.g.\n"
                 "{\"run\": \"<Control>Return\", \"hide\": \"Escape\"}\n"
                 "Actions: " + ", ".join(SHORTCUT_ACTIONS) + ".\n\n"
-                "Ctrl+wheel changes text size. Click an edit to undo or redo it. "
+                "Ctrl+wheel changes text size. Hover an underlined word for its fix. "
                 "Hover a sentence to see its translation. Double-click a word for the dictionary.")
         d = Adw.AlertDialog(heading="Keyboard shortcuts", body=body)
         d.add_response("ok", "OK")
